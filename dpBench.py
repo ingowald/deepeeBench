@@ -6,19 +6,28 @@ For every <root>/config-<name> file (each holding cmake flags), this
      builds/<name>/deepeeRT-{build,install}, and
   2. configures and builds this project's bench tools against that install
      into builds/<name>/dpBench.
-Then it finds all .dpbench files in the given dpBenchData directory.
+Then it runs every .dpbench file in the given dpBenchData directory with
+every config's bench tool, and writes the results - runtime, and whether
+hits are correct to within 2 ulps at double and at float precision - to
+results/<hostname>.html (rows: benches, columns: configs).
 """
 
 import argparse
+import datetime
+import html
 import os
+import re
 import shlex
+import socket
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DEEPEERT_DIR = ROOT.parent / "deepeeRT"
 BUILDS_DIR = ROOT / "builds"
+RESULTS_DIR = ROOT / "results"
 
 
 def find_configs():
@@ -74,6 +83,174 @@ def find_bench_files(data_dir: Path):
     return sorted(p for p in data_dir.rglob("*.dpbench") if p.is_file())
 
 
+def bench_inputs(bench_file: Path):
+    """Return (model file, rays-and-gold-hits file) for a .dpbench file.
+
+    ASSUMPTION, until the dpBenchData readme describes the format:
+    foo.dpbench sits next to foo.dpmini (the model) and foo.raysAndHits
+    (rays plus gold hits)."""
+    return bench_file.with_suffix(".dpmini"), bench_file.with_suffix(".raysAndHits")
+
+
+@dataclass
+class Check:
+    """Gold-hit check at one precision, as reported by dpBench."""
+    num_bad: int
+    num_rays: int
+    max_dist_ulps: float
+    max_pos_ulps: float
+
+    @property
+    def ok(self):
+        return self.num_bad == 0
+
+
+@dataclass
+class Result:
+    """Outcome of running one bench with one config's bench tool."""
+    status: str                     # "ok", or what went wrong
+    seconds_per_pass: float = None  # time to trace all rays once
+    num_rays: int = None
+    checks: dict = field(default_factory=dict)  # "DOUBLE"/"FLOAT" -> Check
+    log: Path = None
+
+
+def run_bench(tool: Path, bench_file: Path, log: Path, watchdog: int) -> Result:
+    """Run one bench with one bench tool; parse its output."""
+    model, rays = bench_inputs(bench_file)
+    for f in (model, rays):
+        if not f.is_file():
+            return Result(f"missing {f.name}")
+    if not tool.is_file():
+        return Result("not built")
+
+    cmd = [str(tool), "--watchDog", str(watchdog), "-imf", str(model), "-irf", str(rays)]
+    print("+ " + " ".join(shlex.quote(c) for c in cmd), flush=True)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # the tool's own watchdog only covers tracing; this also covers loading
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4 * watchdog)
+        out = proc.stdout + proc.stderr
+        log.write_text(out)
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        log.write_text(out + "\n<<< killed: timeout >>>\n")
+        return Result("timeout", log=log)
+
+    result = Result("ok", log=log)
+    if "WATCHDOG TRIGGERED" in out:
+        result.status = "watchdog"
+    elif proc.returncode != 0:
+        result.status = f"exit code {proc.returncode}"
+    m = re.search(r"^PERF_SECONDS_PER_PASS (\S+) (\d+)", out, re.M)
+    if m:
+        result.seconds_per_pass, result.num_rays = float(m.group(1)), int(m.group(2))
+    for m in re.finditer(r"^CHECK_(\w+) (\d+) (\d+) (\S+) (\S+)", out, re.M):
+        result.checks[m.group(1)] = Check(int(m.group(2)), int(m.group(3)),
+                                          float(m.group(4)), float(m.group(5)))
+    if result.status == "ok" and (result.seconds_per_pass is None or not result.checks):
+        result.status = "no results in output"
+    print(f"  -> {result.status}", flush=True)
+    return result
+
+
+def git_rev(repo: Path):
+    r = subprocess.run(["git", "-C", str(repo), "describe", "--always", "--dirty"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or "?"
+
+
+def gpu_name():
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                           capture_output=True, text=True)
+        return ", ".join(sorted(set(r.stdout.split("\n")) - {""})) or "?"
+    except FileNotFoundError:
+        return "?"
+
+
+def fmt_ulps(x):
+    return f"{x:.3g}" if x < 1e4 else f"{x:.1e}"
+
+
+def check_html(label, c: Check):
+    if c.ok:
+        return f'<span class="ok">{label} &#10003;</span>'
+    title = (f"{c.num_bad:,} of {c.num_rays:,} rays wrong; max error: distance "
+             f"{fmt_ulps(c.max_dist_ulps)} ulps, position {fmt_ulps(c.max_pos_ulps)} ulps")
+    return (f'<span class="bad" title="{html.escape(title)}">{label} &#10007; '
+            f'{c.num_bad:,} <small>({c.num_bad / c.num_rays:.2%})</small></span>')
+
+
+def cell_html(r: Result, page_dir: Path):
+    parts = []
+    if r.seconds_per_pass is not None:
+        parts.append(f'<div class="time">{r.seconds_per_pass * 1e3:.3g} ms</div>')
+        if r.num_rays and r.seconds_per_pass > 0:
+            parts.append(f'<div class="rate">{r.num_rays / r.seconds_per_pass / 1e6:.1f} Mrays/s</div>')
+    if r.checks:
+        parts.append('<div class="checks">' + "<br>".join(
+            check_html({"DOUBLE": "dbl", "FLOAT": "flt"}.get(k, k), r.checks[k])
+            for k in ("DOUBLE", "FLOAT") if k in r.checks) + "</div>")
+    if r.status != "ok":
+        parts.append(f'<div class="err">{html.escape(r.status)}</div>')
+    if r.log:
+        rel = os.path.relpath(r.log, page_dir)
+        parts.append(f'<div class="log"><a href="{html.escape(rel)}">log</a></div>')
+    return "".join(parts)
+
+
+def write_html(path: Path, benches, configs, results, info):
+    page_dir = path.parent
+    head = "".join(f"<th>{html.escape(c)}<div class='flags'>{html.escape(' '.join(f))}</div></th>"
+                   for c, f in configs.items())
+    rows = []
+    for b in benches:
+        cells = "".join(f"<td>{cell_html(results[b, c], page_dir)}</td>" for c in configs)
+        rows.append(f"<tr><th class='bench'>{html.escape(b)}</th>{cells}</tr>")
+    info_html = "".join(f"<tr><td>{html.escape(k)}</td><td>{html.escape(v)}</td></tr>"
+                        for k, v in info.items())
+    path.write_text(f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>dpBench results: {html.escape(info["host"])}</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; margin: 2em; color: #222; }}
+  table {{ border-collapse: collapse; }}
+  th, td {{ border: 1px solid #ccc; padding: .4em .7em; vertical-align: top; }}
+  table.results td {{ text-align: right; min-width: 9em; }}
+  table.results th {{ background: #f4f4f4; }}
+  th.bench {{ text-align: left; font-weight: 600; }}
+  .flags {{ font-weight: normal; font-size: 75%; color: #666; font-family: monospace; }}
+  .time {{ font-size: 110%; font-weight: 600; font-variant-numeric: tabular-nums; }}
+  .rate {{ font-size: 80%; color: #666; font-variant-numeric: tabular-nums; }}
+  .checks {{ margin-top: .3em; font-size: 85%; }}
+  .ok {{ color: #1a7f37; }}
+  .bad {{ color: #cf222e; font-weight: 600; cursor: help; }}
+  .err {{ color: #cf222e; font-size: 85%; }}
+  .log {{ font-size: 75%; }}
+  table.info {{ margin-bottom: 1.5em; font-size: 90%; }}
+  table.info td {{ border: none; padding: .1em 1em .1em 0; }}
+  p.legend {{ font-size: 85%; color: #555; max-width: 60em; }}
+</style>
+</head>
+<body>
+<h1>dpBench results: {html.escape(info["host"])}</h1>
+<table class="info">{info_html}</table>
+<table class="results">
+<tr><th></th>{head}</tr>
+{"".join(rows)}
+</table>
+<p class="legend">Time: one pass tracing all rays of the bench (rate in brackets is rays per second).
+<b>dbl</b> / <b>flt</b>: every hit's distance and position are within 2 ulps of the gold hit at
+double / float precision (position error: largest per-component difference, in ulps of the
+largest gold position component). Hover over a failed check for details.</p>
+</body>
+</html>
+""")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run dpBench over a dpBenchData directory.")
     parser.add_argument("data_dir", type=Path,
@@ -87,6 +264,10 @@ def main():
                         help="parallel build jobs")
     parser.add_argument("--skip-build", action="store_true",
                         help="don't (re-)build deepeeRT and the bench tools")
+    parser.add_argument("--watchdog", type=int, default=600,
+                        help="seconds after which a single bench run is aborted")
+    parser.add_argument("-o", "--output", type=Path,
+                        help="results page (default: results/<hostname>.html)")
     args = parser.parse_args()
 
     data_dir = args.data_dir.expanduser().resolve()
@@ -103,29 +284,50 @@ def main():
             sys.exit(f"error: unknown config(s) {unknown}; available: {list(configs)}")
         configs = {c: configs[c] for c in args.configs}
 
+    bench_files = find_bench_files(data_dir)
+    if not bench_files:
+        sys.exit(f"error: no .dpbench files found in {data_dir}")
+    benches = {str(f.relative_to(data_dir).with_suffix("")): f for f in bench_files}
+    print(f"found {len(benches)} bench(es) in {data_dir}: {', '.join(benches)}")
+
     if not args.skip_build:
         ensure_submodules(DEEPEERT_DIR)
         ensure_submodules(ROOT)
 
-    bench_dirs = {}
+    tools = {}
     for name, flags in configs.items():
-        if args.skip_build:
-            bench_dirs[name] = BUILDS_DIR / name / "dpBench"
-        else:
-            bench_dirs[name] = build_config(name, flags, args.prefix_path, args.jobs)
+        tools[name] = BUILDS_DIR / name / "dpBench" / "dpBench"
+        if not args.skip_build:
+            try:
+                build_config(name, flags, args.prefix_path, args.jobs)
+            except subprocess.CalledProcessError as e:
+                print(f"error: building config '{name}' failed: {e}", file=sys.stderr)
+                tools[name] = None
 
-    print(f"\nbench tools for {len(bench_dirs)} config(s):")
-    for name, d in bench_dirs.items():
-        print(f"  {name:24s} {d / 'dpBench'}")
+    host = socket.gethostname()
+    out_path = (args.output or RESULTS_DIR / f"{host}.html").resolve()
+    logs_dir = out_path.parent / f"{out_path.stem}-logs"
+    results = {}
+    for bench, bench_file in benches.items():
+        for name in configs:
+            print(f"=== bench '{bench}', config '{name}'", flush=True)
+            if tools[name] is None:
+                results[bench, name] = Result("build failed")
+                continue
+            log = logs_dir / name / (bench.replace("/", "_") + ".log")
+            results[bench, name] = run_bench(tools[name], bench_file, log, args.watchdog)
 
-    bench_files = find_bench_files(data_dir)
-    if not bench_files:
-        print(f"no .dpbench files found in {data_dir}", file=sys.stderr)
-        return 1
-
-    print(f"\nfound {len(bench_files)} .dpbench file(s) in {data_dir}:")
-    for f in bench_files:
-        print(f"  {f.relative_to(data_dir)}")
+    info = {
+        "host": host,
+        "GPU": gpu_name(),
+        "date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "deepeeRT": git_rev(DEEPEERT_DIR),
+        "deepeeBench": git_rev(ROOT),
+        "data": str(data_dir),
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    write_html(out_path, list(benches), configs, results, info)
+    print(f"\nwrote {out_path}")
     return 0
 
 

@@ -79,7 +79,6 @@ namespace watchDog {
     std::cout << "  -irf inRaysFile.dprays|.raysAndHits|.dpRaysAndHits" << std::endl;
     std::cout << "  -imf inModelsFile.dpmini" << std::endl;
     std::cout << "  --watchDog watchDogTimeInSeconds" << std::endl;
-    std::cout << "  --check-tolerance relTol (gold-hit check for .raysAndHits; default 1e-9)" << std::endl;
     exit(0);
   }
 
@@ -121,9 +120,9 @@ bool endsWith(const std::string &s, const std::string &suffix)
 
 /*! loads a .raysAndHits (or .dpRaysAndHits) file - a flat list of
     RayAndGoldHit entries without a header - as a single ray front.
-    The gold hit distances get stored in 'goldDistances', one per ray */
+    The gold hits get stored in 'goldHits', one per ray */
 std::vector<std::vector<DPRTRay>> loadRaysAndHits(const std::string &fileName,
-                                                  std::vector<double> &goldDistances)
+                                                  std::vector<RayAndGoldHit> &goldHits)
 {
   std::cout << "loading rays-and-hits from " << fileName << std::endl;
   std::ifstream in(fileName.c_str(),std::ios::binary|std::ios::ate);
@@ -141,7 +140,7 @@ std::vector<std::vector<DPRTRay>> loadRaysAndHits(const std::string &fileName,
   std::vector<std::vector<DPRTRay>> ret(1);
   std::vector<DPRTRay> &rays = ret[0];
   rays.resize(numRays);
-  goldDistances.resize(numRays);
+  goldHits.resize(numRays);
   const size_t chunkSize = 1<<20;
   std::vector<RayAndGoldHit> chunk(chunkSize);
   for (size_t begin=0;begin<numRays;begin+=chunkSize) {
@@ -155,57 +154,118 @@ std::vector<std::vector<DPRTRay>> loadRaysAndHits(const std::string &fileName,
       ray.direction = chunk[i].direction;
       ray.tMin      = 0.;
       ray.tMax      = std::numeric_limits<double>::infinity();
-      goldDistances[begin+i] = chunk[i].hitDistance;
+      goldHits[begin+i] = chunk[i];
     }
   }
   std::cout << "loaded " << prettyNumber(numRays) << " rays (single ray front)" << std::endl;
   return ret;
 }
 
-/*! compares the traced hits against the gold hit distances; a gold
-    distance that is not finite or is negative means 'no hit
-    expected'. Returns true if all hits match within the given
-    relative tolerance */
-bool checkHits(const std::vector<DPRTHit> &hits,
-               const std::vector<double>  &goldDistances,
-               double relTolerance)
+/*! size of one unit-in-the-last-place of 'x', for a floating-point
+    type with 'mantissaBits' explicit mantissa bits (52 for double, 23
+    for float) */
+double ulpOf(double x, int mantissaBits)
 {
-  size_t numOK = 0, numMissedHits = 0, numExtraHits = 0, numWrongDist = 0;
-  double maxRelErr = 0.;
+  x = std::abs(x);
+  if (!(x >= std::numeric_limits<double>::min()))
+    // zero (or denormal): use ulp of smallest normal number
+    x = std::numeric_limits<double>::min();
+  return std::ldexp(1.,std::ilogb(x)-mantissaBits);
+}
+
+/*! result of comparing all traced hits against gold, at one precision */
+struct HitCheck {
+  const char *name;
+  int    mantissaBits;
+  size_t numBad = 0, numMissedHits = 0, numExtraHits = 0;
+  size_t numWrongDist = 0, numWrongPos = 0;
+  double maxDistULPs = 0., maxPosULPs = 0.;
   size_t firstBad = size_t(-1);
-  for (size_t i=0;i<hits.size();i++) {
-    const double gold = goldDistances[i];
-    const bool goldHit = std::isfinite(gold) && gold >= 0.;
-    const bool ourHit  = hits[i].primID >= 0;
-    bool ok = true;
-    if (goldHit && !ourHit) {
-      numMissedHits++; ok = false;
-    } else if (!goldHit && ourHit) {
-      numExtraHits++; ok = false;
-    } else if (goldHit && ourHit) {
-      double relErr = std::abs(hits[i].t-gold)/std::max(1.,std::abs(gold));
-      maxRelErr = std::max(maxRelErr,relErr);
-      if (!(relErr <= relTolerance)) { numWrongDist++; ok = false; }
-    }
-    if (ok) numOK++;
-    else if (firstBad == size_t(-1)) firstBad = i;
+};
+
+/*! the max number of ulps (at the given precision) by which a traced
+    hit's distance / position differ from the gold hit. Position
+    error is measured as the max per-component difference, in ulps of
+    the largest gold position component (i.e., of the hit point's
+    overall magnitude), so components near zero don't blow up */
+void hitErrorInULPs(const DPRTRay &ray, const DPRTHit &hit,
+                    const RayAndGoldHit &gold, int mantissaBits,
+                    double &distULPs, double &posULPs)
+{
+  distULPs = std::abs(hit.t-gold.hitDistance)/ulpOf(gold.hitDistance,mantissaBits);
+  const double pos[3] = {
+    ray.origin.x+hit.t*ray.direction.x,
+    ray.origin.y+hit.t*ray.direction.y,
+    ray.origin.z+hit.t*ray.direction.z };
+  const double ref[3] = { gold.hitPosition.x, gold.hitPosition.y, gold.hitPosition.z };
+  double maxRef = 0., maxDiff = 0.;
+  for (int d=0;d<3;d++) {
+    maxRef  = std::max(maxRef,std::abs(ref[d]));
+    maxDiff = std::max(maxDiff,std::abs(pos[d]-ref[d]));
   }
-  const size_t numBad = hits.size()-numOK;
-  std::cout << "checking " << prettyNumber(hits.size())
-            << " hits against gold (rel tolerance " << relTolerance << "):" << std::endl;
-  std::cout << "  ok                 : " << numOK << std::endl;
-  std::cout << "  missed hits        : " << numMissedHits << std::endl;
-  std::cout << "  extra hits         : " << numExtraHits << std::endl;
-  std::cout << "  distance mismatches: " << numWrongDist << std::endl;
-  std::cout << "  max rel dist error : " << maxRelErr << std::endl;
-  if (firstBad != size_t(-1))
-    std::cout << "  first bad ray #" << firstBad
-              << ": gold t=" << goldDistances[firstBad]
-              << ", traced primID=" << hits[firstBad].primID
-              << " t=" << hits[firstBad].t << std::endl;
-  std::cout << "CHECK_MISMATCHES " << numBad << std::endl;
-  std::cout << (numBad == 0 ? "CHECK PASSED" : "CHECK FAILED") << std::endl;
-  return numBad == 0;
+  posULPs = maxDiff/ulpOf(maxRef,mantissaBits);
+}
+
+/*! compares the traced hits against the gold hits, once each at
+    double and float precision: a hit is correct at a precision if
+    both distance and position are within 'maxULPs' ulps of gold at
+    that precision. A gold distance that is not finite or is negative
+    means 'no hit expected'. Prints a summary per precision, plus
+    machine-readable lines
+
+      CHECK_<NAME> <numBad> <numRays> <maxDistULPs> <maxPosULPs>
+*/
+void checkHits(const std::vector<DPRTRay>       &rays,
+               const std::vector<DPRTHit>       &hits,
+               const std::vector<RayAndGoldHit> &goldHits,
+               double maxULPs)
+{
+  HitCheck checks[2];
+  checks[0].name = "DOUBLE"; checks[0].mantissaBits = 52;
+  checks[1].name = "FLOAT";  checks[1].mantissaBits = 23;
+  for (size_t i=0;i<hits.size();i++) {
+    const double goldT = goldHits[i].hitDistance;
+    const bool goldHit = std::isfinite(goldT) && goldT >= 0.;
+    const bool ourHit  = hits[i].primID >= 0;
+    for (auto &c : checks) {
+      bool ok = true;
+      if (goldHit && !ourHit) {
+        c.numMissedHits++; ok = false;
+      } else if (!goldHit && ourHit) {
+        c.numExtraHits++; ok = false;
+      } else if (goldHit && ourHit) {
+        double distULPs, posULPs;
+        hitErrorInULPs(rays[i],hits[i],goldHits[i],c.mantissaBits,distULPs,posULPs);
+        c.maxDistULPs = std::max(c.maxDistULPs,distULPs);
+        c.maxPosULPs  = std::max(c.maxPosULPs,posULPs);
+        if (!(distULPs <= maxULPs)) { c.numWrongDist++; ok = false; }
+        if (!(posULPs  <= maxULPs)) { c.numWrongPos++;  ok = false; }
+      }
+      if (!ok) {
+        if (c.firstBad == size_t(-1)) c.firstBad = i;
+        c.numBad++;
+      }
+    }
+  }
+  for (auto &c : checks) {
+    std::cout << "checking " << prettyNumber(hits.size())
+              << " hits against gold at " << c.name << " precision (max "
+              << maxULPs << " ulps):" << std::endl;
+    std::cout << "  ok                 : " << (hits.size()-c.numBad) << std::endl;
+    std::cout << "  missed hits        : " << c.numMissedHits << std::endl;
+    std::cout << "  extra hits         : " << c.numExtraHits << std::endl;
+    std::cout << "  distance mismatches: " << c.numWrongDist << std::endl;
+    std::cout << "  position mismatches: " << c.numWrongPos << std::endl;
+    std::cout << "  max distance error : " << c.maxDistULPs << " ulps" << std::endl;
+    std::cout << "  max position error : " << c.maxPosULPs << " ulps" << std::endl;
+    if (c.firstBad != size_t(-1))
+      std::cout << "  first bad ray #" << c.firstBad
+                << ": gold t=" << goldHits[c.firstBad].hitDistance
+                << ", traced primID=" << hits[c.firstBad].primID
+                << " t=" << hits[c.firstBad].t << std::endl;
+    std::cout << "CHECK_" << c.name << " " << c.numBad << " " << hits.size()
+              << " " << c.maxDistULPs << " " << c.maxPosULPs << std::endl;
+  }
 }
 
 DPRTModel toDPRT(DPRTContext ctx,
@@ -268,7 +328,9 @@ int main(int ac, char **av)
   std::string inHitsName = "";
   std::string outHitsName = "";
   double numSecsForMeasure = 4.;
-  double checkTolerance = 1e-9;
+  // max error (in ulps of the respective precision) for a hit to count
+  // as correct
+  const double checkMaxULPs = 2.;
 
   for (int i=1;i<ac;i++) {
     const std::string arg = av[i];
@@ -278,8 +340,6 @@ int main(int ac, char **av)
       inModelName = av[++i];
     else if (arg == "-irf")
       inRaysName = av[++i];
-    else if (arg == "--check-tolerance")
-      checkTolerance = std::stod(av[++i]);
     else if (arg == "--watchDog")
       watchDog::timeToTrigger = std::stoi(av[++i]);
     else
@@ -294,12 +354,12 @@ int main(int ac, char **av)
   DPRTContext ctx = dprtContextCreate(DPRT_CONTEXT_GPU,0);
   DPRTModel dpModel = toDPRT(ctx,miniModel);
 
-  std::vector<double> goldDistances;
+  std::vector<RayAndGoldHit> goldHits;
   const bool haveGoldHits
     = endsWith(inRaysName,".raysAndHits") || endsWith(inRaysName,".dpRaysAndHits");
   std::vector<std::vector<DPRTRay>> hostRayFronts
     = haveGoldHits
-    ? loadRaysAndHits(inRaysName,goldDistances)
+    ? loadRaysAndHits(inRaysName,goldHits)
     : loadRays(inRaysName);
   std::vector<DPRTRay *> devRayFronts;
   std::vector<DPRTHit *> devHitFronts;
@@ -337,6 +397,10 @@ int main(int ac, char **av)
             << prettyDouble(numAllRays/timeForTheseIts) << "rays/s"
             << std::endl;
   std::cout << "PERF_RPS " << prettyDouble(numAllRays/timeForTheseIts) << std::endl;
+  // machine-readable: seconds per tracing all ray fronts once, and
+  // number of rays in all fronts
+  std::cout << "PERF_SECONDS_PER_PASS " << (timeForTheseIts/numItsDone)
+            << " " << numRaysInTotal << std::endl;
   watchDog::end();
 
   if (haveGoldHits) {
@@ -344,8 +408,7 @@ int main(int ac, char **av)
     std::vector<DPRTHit> hits(devRayCounts[0]);
     cudaMemcpy(hits.data(),devHitFronts[0],hits.size()*sizeof(DPRTHit),
                cudaMemcpyDefault);
-    if (!checkHits(hits,goldDistances,checkTolerance))
-      return 1;
+    checkHits(hostRayFronts[0],hits,goldHits,checkMaxULPs);
   }
   return 0;
 }
