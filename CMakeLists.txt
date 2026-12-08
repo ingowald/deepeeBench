@@ -18,8 +18,7 @@ if (NOT DPRT_OMP)
 endif()
 
 add_subdirectory(submodules/miniDP)
-#find_package(dprt REQUIRED)
-add_subdirectory(submodules/deepeeRT)
+find_package(dprt REQUIRED)
 
 
 add_executable(dpBench
