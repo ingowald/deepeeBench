@@ -22,7 +22,7 @@ find_package(dprt REQUIRED)
 
 
 add_executable(dpBench
-  bench.cu
+  apps/bench.cu
 )
 target_link_libraries(dpBench
   PUBLIC
@@ -32,13 +32,14 @@ target_link_libraries(dpBench
 
 option(DPB_FORCE_BUG "Force Bug" OFF)
 add_executable(dpMakePrimaryRays
-  makePrimaryRays.cu
+  apps/makePrimaryRays.cu
   )
   target_link_libraries(dpMakePrimaryRays
   PUBLIC
   dprt::dprt
   miniSceneDP
 )
+target_include_directories(dpMakePrimaryRays PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 if (DPB_FORCE_BUG)
   target_compile_definitions(dpMakePrimaryRays PUBLIC -DFORCE_BUG=1)
 endif()    
