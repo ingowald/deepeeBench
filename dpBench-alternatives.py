@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dpBench driver.
+"""dpBench-alternatives: compares dprt backend alternatives (the config-* files).
 
 For every <root>/config-<name> file (each holding cmake flags), this
   1. configures, builds and installs ../deepeeRT with those flags into
@@ -7,9 +7,10 @@ For every <root>/config-<name> file (each holding cmake flags), this
   2. configures and builds this project's bench tools against that install
      into builds/<name>/dpBench.
 Then it runs every .dpbench file in the given dpBenchData directory with
-every config's bench tool, and writes the results - runtime, and whether
+every config's bench tool - the cuBQL-double reference config first, then
+the others, each with a timeout of 10x the reference's runtime - and writes the results - runtime, and whether
 hits are correct to within 2 ulps at double and at float precision - to
-results/<hostname>.html (rows: benches, columns: configs).
+results/alternatives-<hostname>.html (rows: benches, columns: configs).
 """
 
 import argparse
@@ -21,6 +22,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -28,6 +30,9 @@ ROOT = Path(__file__).resolve().parent
 DEEPEERT_DIR = ROOT.parent / "deepeeRT"
 BUILDS_DIR = ROOT / "builds"
 RESULTS_DIR = ROOT / "results"
+# always run first, per bench; its runtime sets the other configs' timeout
+REFERENCE_CONFIG = "cuBQL-double"
+TIMEOUT_FACTOR = 10
 
 
 def find_configs():
@@ -113,10 +118,14 @@ class Result:
     num_rays: int = None
     checks: dict = field(default_factory=dict)  # "DOUBLE"/"FLOAT" -> Check
     log: Path = None
+    wall_seconds: float = None      # runtime of the whole dpBench process
+    timeout_note: str = None        # how the timeout was chosen, if it hit
 
 
-def run_bench(tool: Path, bench_file: Path, log: Path, watchdog: int) -> Result:
-    """Run one bench with one bench tool; parse its output."""
+def run_bench(tool: Path, bench_file: Path, log: Path, watchdog: int,
+              timeout: float, timeout_note: str) -> Result:
+    """Run one bench with one bench tool, killing it after 'timeout'
+    seconds; parse its output."""
     model, rays = bench_inputs(bench_file)
     for f in (model, rays):
         if not f.is_file():
@@ -127,17 +136,23 @@ def run_bench(tool: Path, bench_file: Path, log: Path, watchdog: int) -> Result:
     cmd = [str(tool), "--watchDog", str(watchdog), "-imf", str(model), "-irf", str(rays)]
     print("+ " + " ".join(shlex.quote(c) for c in cmd), flush=True)
     log.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
     try:
         # the tool's own watchdog only covers tracing; this also covers loading
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4 * watchdog)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         out = proc.stdout + proc.stderr
         log.write_text(out)
     except subprocess.TimeoutExpired as e:
-        out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        log.write_text(out + "\n<<< killed: timeout >>>\n")
-        return Result("timeout", log=log)
+        out = e.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode(errors="replace")
+        log.write_text(out + f"\n<<< TIMEOUT: killed after {timeout:.1f}s ({timeout_note}) >>>\n")
+        print("  " + "#" * 60 + f"\n  ###  TIMEOUT: killed after {timeout:.1f}s ({timeout_note})"
+              + "\n  " + "#" * 60, flush=True)
+        return Result("TIMEOUT", log=log, wall_seconds=time.monotonic() - t0,
+                      timeout_note=f"killed after {timeout:.1f} s ({timeout_note})")
 
-    result = Result("ok", log=log)
+    result = Result("ok", log=log, wall_seconds=time.monotonic() - t0)
     if "WATCHDOG TRIGGERED" in out:
         result.status = "watchdog"
     elif proc.returncode != 0:
@@ -150,7 +165,7 @@ def run_bench(tool: Path, bench_file: Path, log: Path, watchdog: int) -> Result:
                                           float(m.group(4)), float(m.group(5)))
     if result.status == "ok" and (result.seconds_per_pass is None or not result.checks):
         result.status = "no results in output"
-    print(f"  -> {result.status}", flush=True)
+    print(f"  -> {result.status} ({result.wall_seconds:.1f}s)", flush=True)
     return result
 
 
@@ -184,6 +199,9 @@ def check_html(label, c: Check):
 
 def cell_html(r: Result, page_dir: Path):
     parts = []
+    if r.status == "TIMEOUT":
+        parts.append(f'<div class="timeout">TIMEOUT</div>'
+                     f'<div class="err">{html.escape(r.timeout_note)}</div>')
     if r.seconds_per_pass is not None:
         parts.append(f'<div class="time">{r.seconds_per_pass * 1e3:.3g} ms</div>')
         if r.num_rays and r.seconds_per_pass > 0:
@@ -192,8 +210,10 @@ def cell_html(r: Result, page_dir: Path):
         parts.append('<div class="checks">' + "<br>".join(
             check_html({"DOUBLE": "dbl", "FLOAT": "flt"}.get(k, k), r.checks[k])
             for k in ("DOUBLE", "FLOAT") if k in r.checks) + "</div>")
-    if r.status != "ok":
+    if r.status not in ("ok", "TIMEOUT"):
         parts.append(f'<div class="err">{html.escape(r.status)}</div>')
+    if r.wall_seconds is not None and r.status != "TIMEOUT":
+        parts.append(f'<div class="wall">run: {r.wall_seconds:.1f} s</div>')
     if r.log:
         rel = os.path.relpath(r.log, page_dir)
         parts.append(f'<div class="log"><a href="{html.escape(rel)}">log</a></div>')
@@ -229,6 +249,9 @@ def write_html(path: Path, benches, configs, results, info):
   .ok {{ color: #1a7f37; }}
   .bad {{ color: #cf222e; font-weight: 600; cursor: help; }}
   .err {{ color: #cf222e; font-size: 85%; }}
+  .timeout {{ color: #fff; background: #cf222e; font-size: 160%; font-weight: 900;
+              text-align: center; padding: .2em .4em; margin-bottom: .2em; letter-spacing: .05em; }}
+  .wall {{ font-size: 75%; color: #888; }}
   .log {{ font-size: 75%; }}
   table.info {{ margin-bottom: 1.5em; font-size: 90%; }}
   table.info td {{ border: none; padding: .1em 1em .1em 0; }}
@@ -242,7 +265,10 @@ def write_html(path: Path, benches, configs, results, info):
 <tr><th></th>{head}</tr>
 {"".join(rows)}
 </table>
-<p class="legend">Time: one pass tracing all rays of the bench (rate in brackets is rays per second).
+<p class="legend">Time: one pass tracing all rays of the bench (rate: rays per second);
+run: wall-clock time of the whole dpBench run, including loading.
+{html.escape(REFERENCE_CONFIG)} runs first for each bench; every other config is killed with a
+TIMEOUT after {TIMEOUT_FACTOR}&times; the reference's run time.
 <b>dbl</b> / <b>flt</b>: every hit's distance and position are within 2 ulps of the gold hit at
 double / float precision (position error: largest per-component difference, in ulps of the
 largest gold position component). Hover over a failed check for details.</p>
@@ -267,7 +293,7 @@ def main():
     parser.add_argument("--watchdog", type=int, default=600,
                         help="seconds after which a single bench run is aborted")
     parser.add_argument("-o", "--output", type=Path,
-                        help="results page (default: results/<hostname>.html)")
+                        help="results page (default: results/alternatives-<hostname>.html)")
     args = parser.parse_args()
 
     data_dir = args.data_dir.expanduser().resolve()
@@ -283,6 +309,11 @@ def main():
         if unknown:
             sys.exit(f"error: unknown config(s) {unknown}; available: {list(configs)}")
         configs = {c: configs[c] for c in args.configs}
+    if REFERENCE_CONFIG not in find_configs():
+        sys.exit(f"error: reference config file 'config-{REFERENCE_CONFIG}' not found")
+    # reference config always runs, and first
+    configs = {REFERENCE_CONFIG: find_configs()[REFERENCE_CONFIG],
+               **{c: f for c, f in configs.items() if c != REFERENCE_CONFIG}}
 
     bench_files = find_bench_files(data_dir)
     if not bench_files:
@@ -305,17 +336,25 @@ def main():
                 tools[name] = None
 
     host = socket.gethostname()
-    out_path = (args.output or RESULTS_DIR / f"{host}.html").resolve()
+    out_path = (args.output or RESULTS_DIR / f"alternatives-{host}.html").resolve()
     logs_dir = out_path.parent / f"{out_path.stem}-logs"
     results = {}
     for bench, bench_file in benches.items():
+        # default timeout, used for the reference itself, and for the
+        # others if the reference didn't complete
+        timeout, timeout_note = 4 * args.watchdog, "default timeout"
         for name in configs:
             print(f"=== bench '{bench}', config '{name}'", flush=True)
             if tools[name] is None:
                 results[bench, name] = Result("build failed")
                 continue
             log = logs_dir / name / (bench.replace("/", "_") + ".log")
-            results[bench, name] = run_bench(tools[name], bench_file, log, args.watchdog)
+            r = run_bench(tools[name], bench_file, log, args.watchdog, timeout, timeout_note)
+            results[bench, name] = r
+            if name == REFERENCE_CONFIG and r.status == "ok":
+                timeout = TIMEOUT_FACTOR * r.wall_seconds
+                timeout_note = (f"{TIMEOUT_FACTOR}x {REFERENCE_CONFIG}'s "
+                                f"{r.wall_seconds:.1f} s")
 
     info = {
         "host": host,
