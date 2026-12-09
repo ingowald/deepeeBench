@@ -74,11 +74,17 @@ namespace watchDog {
   void usage(const std::string &error)
   {
     if (error != "") std::cout << "Error : " << error << "\n\n";
-    std::cout << "./dpBench <flags>" << std::endl;
+    std::cout << "./dpBench [model.dpmini [rays.raysAndHits]] <flags>" << std::endl;
+    std::cout << "(positional args are the same as -imf and -irf, in that order)" << std::endl;
     std::cout << "/w flags:" << std::endl;
-    std::cout << "  -irf inRaysFile.dprays|.raysAndHits|.dpRaysAndHits" << std::endl;
+    std::cout << "  -irf inRaysFile.dprays|.raysAndHits|.dpRaysAndHits|.matsRaysAndHits" << std::endl;
+    std::cout << "      (.matsRaysAndHits files get traced with dprtTrace_OpenMC(),"<< std::endl;
+    std::cout << "       all others with dprtTrace())" << std::endl;
     std::cout << "  -imf inModelsFile.dpmini" << std::endl;
     std::cout << "  --watchDog watchDogTimeInSeconds" << std::endl;
+    std::cout << "  -oh outHits.bin (raw dump of traced DPRTHit structs)" << std::endl;
+    std::cout << "  --openmc-assume-not-embedded (.matsRaysAndHits only: trace with" << std::endl;
+    std::cout << "      expectModelToBeProperlyEmbedded=false; default is true)" << std::endl;
     exit(0);
   }
 
@@ -112,6 +118,16 @@ struct RayAndGoldHit {
 };
 static_assert(sizeof(RayAndGoldHit) == 10*sizeof(double));
 
+/*! one entry of a .matsRaysAndHits file (see ~/models/dpBench/README.md):
+    a RayAndGoldHit, plus the material the ray travels in. A NaN
+    hitDistance means 'no valid gold hit' (that ray does not get checked) */
+struct MatRayAndGoldHit {
+  RayAndGoldHit rayAndHit;
+  int32_t       material;
+  int32_t       pad;
+};
+static_assert(sizeof(MatRayAndGoldHit) == 88);
+
 bool endsWith(const std::string &s, const std::string &suffix)
 {
   return s.size() >= suffix.size()
@@ -121,8 +137,18 @@ bool endsWith(const std::string &s, const std::string &suffix)
 /*! loads a .raysAndHits (or .dpRaysAndHits) file - a flat list of
     RayAndGoldHit entries without a header - as a single ray front.
     The gold hits get stored in 'goldHits', one per ray */
+template<typename Entry>
+const RayAndGoldHit &rayAndHitOf(const Entry &e);
+template<> const RayAndGoldHit &rayAndHitOf(const RayAndGoldHit &e) { return e; }
+template<> const RayAndGoldHit &rayAndHitOf(const MatRayAndGoldHit &e) { return e.rayAndHit; }
+
+/*! loads a .raysAndHits/.dpRaysAndHits (Entry=RayAndGoldHit) or
+    .matsRaysAndHits (Entry=MatRayAndGoldHit) file; for the latter, the
+    rays' materials get stored in 'materials' */
+template<typename Entry>
 std::vector<std::vector<DPRTRay>> loadRaysAndHits(const std::string &fileName,
-                                                  std::vector<RayAndGoldHit> &goldHits)
+                                                  std::vector<RayAndGoldHit> &goldHits,
+                                                  std::vector<int> *materials)
 {
   std::cout << "loading rays-and-hits from " << fileName << std::endl;
   std::ifstream in(fileName.c_str(),std::ios::binary|std::ios::ate);
@@ -130,10 +156,10 @@ std::vector<std::vector<DPRTRay>> loadRaysAndHits(const std::string &fileName,
     throw std::runtime_error("could not open rays-and-hits file '"+fileName+"'");
   size_t fileSize = in.tellg();
   in.seekg(0);
-  if (fileSize % sizeof(RayAndGoldHit) != 0)
+  if (fileSize % sizeof(Entry) != 0)
     throw std::runtime_error("size of rays-and-hits file '"+fileName
                              +"' is not a multiple of the entry size");
-  size_t numRays = fileSize / sizeof(RayAndGoldHit);
+  size_t numRays = fileSize / sizeof(Entry);
   if (numRays > (size_t)std::numeric_limits<int>::max())
     throw std::runtime_error("too many rays for a single ray front");
 
@@ -141,20 +167,23 @@ std::vector<std::vector<DPRTRay>> loadRaysAndHits(const std::string &fileName,
   std::vector<DPRTRay> &rays = ret[0];
   rays.resize(numRays);
   goldHits.resize(numRays);
+  if (materials) materials->resize(numRays);
   const size_t chunkSize = 1<<20;
-  std::vector<RayAndGoldHit> chunk(chunkSize);
+  std::vector<Entry> chunk(chunkSize);
   for (size_t begin=0;begin<numRays;begin+=chunkSize) {
     size_t count = std::min(chunkSize,numRays-begin);
-    in.read((char *)chunk.data(),count*sizeof(RayAndGoldHit));
+    in.read((char *)chunk.data(),count*sizeof(Entry));
     if (!in.good())
       throw std::runtime_error("error reading rays-and-hits file '"+fileName+"'");
     for (size_t i=0;i<count;i++) {
+      const RayAndGoldHit &e = rayAndHitOf(chunk[i]);
       DPRTRay &ray = rays[begin+i];
-      ray.origin    = chunk[i].origin;
-      ray.direction = chunk[i].direction;
+      ray.origin    = e.origin;
+      ray.direction = e.direction;
       ray.tMin      = 0.;
       ray.tMax      = std::numeric_limits<double>::infinity();
-      goldHits[begin+i] = chunk[i];
+      goldHits[begin+i] = e;
+      if (materials) (*materials)[begin+i] = ((const MatRayAndGoldHit&)chunk[i]).material;
     }
   }
   std::cout << "loaded " << prettyNumber(numRays) << " rays (single ray front)" << std::endl;
@@ -218,13 +247,19 @@ void hitErrorInULPs(const DPRTRay &ray, const DPRTHit &hit,
 void checkHits(const std::vector<DPRTRay>       &rays,
                const std::vector<DPRTHit>       &hits,
                const std::vector<RayAndGoldHit> &goldHits,
-               double maxULPs)
+               double maxULPs,
+               /*! .matsRaysAndHits: NaN gold distance = no valid
+                   gold hit; such rays do not get checked */
+               bool skipNaNGold)
 {
   HitCheck checks[2];
   checks[0].name = "DOUBLE"; checks[0].mantissaBits = 52;
   checks[1].name = "FLOAT";  checks[1].mantissaBits = 23;
+  size_t numChecked = 0;
   for (size_t i=0;i<hits.size();i++) {
     const double goldT = goldHits[i].hitDistance;
+    if (skipNaNGold && std::isnan(goldT)) continue;
+    numChecked++;
     const bool goldHit = std::isfinite(goldT) && goldT >= 0.;
     const bool ourHit  = hits[i].primID >= 0;
     for (auto &c : checks) {
@@ -248,10 +283,10 @@ void checkHits(const std::vector<DPRTRay>       &rays,
     }
   }
   for (auto &c : checks) {
-    std::cout << "checking " << prettyNumber(hits.size())
+    std::cout << "checking " << prettyNumber(numChecked)
               << " hits against gold at " << c.name << " precision (max "
               << maxULPs << " ulps):" << std::endl;
-    std::cout << "  ok                 : " << (hits.size()-c.numBad) << std::endl;
+    std::cout << "  ok                 : " << (numChecked-c.numBad) << std::endl;
     std::cout << "  missed hits        : " << c.numMissedHits << std::endl;
     std::cout << "  extra hits         : " << c.numExtraHits << std::endl;
     std::cout << "  distance mismatches: " << c.numWrongDist << std::endl;
@@ -263,7 +298,7 @@ void checkHits(const std::vector<DPRTRay>       &rays,
                 << ": gold t=" << goldHits[c.firstBad].hitDistance
                 << ", traced primID=" << hits[c.firstBad].primID
                 << " t=" << hits[c.firstBad].t << std::endl;
-    std::cout << "CHECK_" << c.name << " " << c.numBad << " " << hits.size()
+    std::cout << "CHECK_" << c.name << " " << c.numBad << " " << numChecked
               << " " << c.maxDistULPs << " " << c.maxPosULPs << std::endl;
   }
 }
@@ -277,14 +312,15 @@ DPRTModel toDPRT(DPRTContext ctx,
 
   std::vector<DPRTGroup> instanceGroups;
   std::vector<mini::common::affine3d> instanceTransforms;
-  uint64_t uniqueMeshIDs = 0;
   for (auto inst : miniModel->instances) {
     if (!dprtGroupFor[inst->object]) {
       std::vector<DPRTTriangles> meshes;
       for (auto miniMesh : inst->object->meshes) {
         DPRTTriangles dt
           = dprtCreateTriangles(ctx,
-                                 uniqueMeshIDs++,
+                                 // the mesh's userGeomData as stored
+                                 // in the .dpmini file (0 if not set)
+                                 miniMesh->userGeomData,
                                  (DPRTvec3*)miniMesh->vertices.data(),
                                  miniMesh->vertices.size(),
                                  (DPRTint3*)miniMesh->indices.data(),
@@ -312,13 +348,24 @@ DPRTModel toDPRT(DPRTContext ctx,
 
 
 
+/*! per-ray materials (device; one array per ray front) for
+    .matsRaysAndHits files, which get traced with dprtTrace_OpenMC();
+    empty for all other ray files, which use the regular dprtTrace() */
+std::vector<int *> devMaterialFronts;
+/*! see --openmc-assume-not-embedded */
+bool openMCProperlyEmbedded = true;
+
 void trace(DPRTModel dpModel,
            std::vector<DPRTRay *> &devRayFronts,
            std::vector<DPRTHit *> &devHitFronts,
            std::vector<int>      &devRayCounts)
 {
-  for (int i=0;i<devRayFronts.size();i++) 
-    dprtTrace(dpModel,devRayFronts[i],devHitFronts[i],devRayCounts[i]);
+  for (int i=0;i<devRayFronts.size();i++)
+    if (devMaterialFronts.empty())
+      dprtTrace(dpModel,devRayFronts[i],devHitFronts[i],devRayCounts[i]);
+    else
+      dprtTrace_OpenMC(dpModel,devRayFronts[i],devHitFronts[i],devRayCounts[i],
+                       devMaterialFronts[i],openMCProperlyEmbedded);
 }
 
 int main(int ac, char **av)
@@ -340,8 +387,14 @@ int main(int ac, char **av)
       inModelName = av[++i];
     else if (arg == "-irf")
       inRaysName = av[++i];
+    else if (arg == "--openmc-assume-not-embedded")
+      openMCProperlyEmbedded = false;
     else if (arg == "--watchDog")
       watchDog::timeToTrigger = std::stoi(av[++i]);
+    else if (arg[0] != '-' && inModelName.empty())
+      inModelName = arg;
+    else if (arg[0] != '-' && inRaysName.empty())
+      inRaysName = arg;
     else
       throw std::runtime_error("unknown cmdline arg '"+arg+"'");
   }
@@ -355,12 +408,25 @@ int main(int ac, char **av)
   DPRTModel dpModel = toDPRT(ctx,miniModel);
 
   std::vector<RayAndGoldHit> goldHits;
+  const bool haveMaterials = endsWith(inRaysName,".matsRaysAndHits");
   const bool haveGoldHits
-    = endsWith(inRaysName,".raysAndHits") || endsWith(inRaysName,".dpRaysAndHits");
+    = haveMaterials
+    || endsWith(inRaysName,".raysAndHits") || endsWith(inRaysName,".dpRaysAndHits");
+  if (!openMCProperlyEmbedded && !haveMaterials)
+    usage("--openmc-assume-not-embedded requires a .matsRaysAndHits rays file");
+  std::vector<int> materials;
   std::vector<std::vector<DPRTRay>> hostRayFronts
-    = haveGoldHits
-    ? loadRaysAndHits(inRaysName,goldHits)
+    = haveMaterials
+    ? loadRaysAndHits<MatRayAndGoldHit>(inRaysName,goldHits,&materials)
+    : haveGoldHits
+    ? loadRaysAndHits<RayAndGoldHit>(inRaysName,goldHits,nullptr)
     : loadRays(inRaysName);
+  if (haveMaterials) {
+    // a rays-and-hits file always yields exactly one ray front
+    devMaterialFronts = { upload<int>(materials) };
+    std::cout << "tracing with dprtTrace_OpenMC(), expectModelToBeProperlyEmbedded="
+              << (openMCProperlyEmbedded ? "true" : "false") << std::endl;
+  }
   std::vector<DPRTRay *> devRayFronts;
   std::vector<DPRTHit *> devHitFronts;
   std::vector<int>       devRayCounts;
@@ -403,12 +469,26 @@ int main(int ac, char **av)
             << " " << numRaysInTotal << std::endl;
   watchDog::end();
 
+  if (!outHitsName.empty()) {
+    // raw dump of the traced hits, all ray fronts back to back, as
+    // DPRTHit structs (no header)
+    std::ofstream out(outHitsName.c_str(),std::ios::binary);
+    for (int i=0;i<devHitFronts.size();i++) {
+      std::vector<DPRTHit> hits(devRayCounts[i]);
+      cudaMemcpy(hits.data(),devHitFronts[i],hits.size()*sizeof(DPRTHit),
+                 cudaMemcpyDefault);
+      out.write((const char *)hits.data(),hits.size()*sizeof(DPRTHit));
+    }
+    std::cout << "wrote traced hits to " << outHitsName << std::endl;
+  }
+
   if (haveGoldHits) {
     // a rays-and-hits file always yields exactly one ray front
     std::vector<DPRTHit> hits(devRayCounts[0]);
     cudaMemcpy(hits.data(),devHitFronts[0],hits.size()*sizeof(DPRTHit),
                cudaMemcpyDefault);
-    checkHits(hostRayFronts[0],hits,goldHits,checkMaxULPs);
+    checkHits(hostRayFronts[0],hits,goldHits,checkMaxULPs,
+              /*skipNaNGold*/haveMaterials);
   }
   return 0;
 }

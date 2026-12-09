@@ -10,11 +10,13 @@ Then it runs every .dpbench file in the given dpBenchData directory with
 every config's bench tool - the cuBQL-double reference config first, then
 the others, each with a timeout of 10x the reference's runtime - and writes the results - runtime, and whether
 hits are correct to within 2 ulps at double and at float precision - to
-results/alternatives-<hostname>.html (rows: benches, columns: configs).
+results/alternatives-<hostname>.html (rows: benches, columns: configs), plus
+the same table as LaTeX in results/alternatives-<hostname>.tex.
 """
 
 import argparse
 import datetime
+import fnmatch
 import html
 import os
 import re
@@ -88,13 +90,39 @@ def find_bench_files(data_dir: Path):
     return sorted(p for p in data_dir.rglob("*.dpbench") if p.is_file())
 
 
-def bench_inputs(bench_file: Path):
-    """Return (model file, rays-and-gold-hits file) for a .dpbench file.
+def bench_command(bench_file: Path, tool: Path, watchdog: int):
+    """Return the command line for running a .dpbench file with 'tool'.
 
-    ASSUMPTION, until the dpBenchData readme describes the format:
-    foo.dpbench sits next to foo.dpmini (the model) and foo.raysAndHits
-    (rays plus gold hits)."""
-    return bench_file.with_suffix(".dpmini"), bench_file.with_suffix(".raysAndHits")
+    Per the dpBenchData README: '#' lines are skipped, all other lines are
+    concatenated into one command line, in which {RAYSANDHITS} is the
+    bench tool and {PWD} the .dpbench file's directory (commands also run
+    in that directory, as some use relative paths)."""
+    lines = [l for l in bench_file.read_text().splitlines()
+             if l.strip() and not l.lstrip().startswith("#")]
+    cmd = " ".join(lines)
+    cmd = cmd.replace("{RAYSANDHITS}", shlex.quote(str(tool)))
+    cmd = cmd.replace("{PWD}", shlex.quote(str(bench_file.parent)))
+    return shlex.split(cmd) + ["--watchDog", str(watchdog)]
+
+
+OPENMC_NOT_EMBEDDED_FLAG = "--openmc-assume-not-embedded"
+
+
+def trace_mode(bench_file: Path):
+    """How dpBench traces this bench, from its command line: a
+    .matsRaysAndHits rays file means dprtTrace_OpenMC() (with
+    expectModelToBeProperlyEmbedded=false if the command has
+    --openmc-assume-not-embedded); anything else the regular dprtTrace().
+    Returns a short label for the results tables, '' for dprtTrace()."""
+    args = bench_command(bench_file, Path("dpBench"), 0)
+    if not any(a.endswith(".matsRaysAndHits") for a in args):
+        if OPENMC_NOT_EMBEDDED_FLAG in args:
+            print(f"warning: {bench_file}: {OPENMC_NOT_EMBEDDED_FLAG} "
+                  f"without a .matsRaysAndHits file", file=sys.stderr)
+        return ""
+    if OPENMC_NOT_EMBEDDED_FLAG in args:
+        return "OpenMC trace, not embedded"
+    return "OpenMC trace, embedded"
 
 
 @dataclass
@@ -126,20 +154,20 @@ def run_bench(tool: Path, bench_file: Path, log: Path, watchdog: int,
               timeout: float, timeout_note: str) -> Result:
     """Run one bench with one bench tool, killing it after 'timeout'
     seconds; parse its output."""
-    model, rays = bench_inputs(bench_file)
-    for f in (model, rays):
-        if not f.is_file():
-            return Result(f"missing {f.name}")
     if not tool.is_file():
         return Result("not built")
 
-    cmd = [str(tool), "--watchDog", str(watchdog), "-imf", str(model), "-irf", str(rays)]
+    try:
+        cmd = bench_command(bench_file, tool, watchdog)
+    except ValueError as e:
+        return Result(f"bad .dpbench file: {e}")
     print("+ " + " ".join(shlex.quote(c) for c in cmd), flush=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     try:
         # the tool's own watchdog only covers tracing; this also covers loading
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              cwd=bench_file.parent)
         out = proc.stdout + proc.stderr
         log.write_text(out)
     except subprocess.TimeoutExpired as e:
@@ -184,6 +212,12 @@ def gpu_name():
         return "?"
 
 
+def fmt_ms(seconds):
+    """Milliseconds, 3 significant digits, never in exponent notation."""
+    ms = seconds * 1e3
+    return f"{ms:,.0f}" if ms >= 100 else f"{ms:.3g}"
+
+
 def fmt_ulps(x):
     return f"{x:.3g}" if x < 1e4 else f"{x:.1e}"
 
@@ -203,7 +237,7 @@ def cell_html(r: Result, page_dir: Path):
         parts.append(f'<div class="timeout">TIMEOUT</div>'
                      f'<div class="err">{html.escape(r.timeout_note)}</div>')
     if r.seconds_per_pass is not None:
-        parts.append(f'<div class="time">{r.seconds_per_pass * 1e3:.3g} ms</div>')
+        parts.append(f'<div class="time">{fmt_ms(r.seconds_per_pass)} ms</div>')
         if r.num_rays and r.seconds_per_pass > 0:
             parts.append(f'<div class="rate">{r.num_rays / r.seconds_per_pass / 1e6:.1f} Mrays/s</div>')
     if r.checks:
@@ -220,14 +254,15 @@ def cell_html(r: Result, page_dir: Path):
     return "".join(parts)
 
 
-def write_html(path: Path, benches, configs, results, info):
+def write_html(path: Path, benches, configs, results, info, modes):
     page_dir = path.parent
     head = "".join(f"<th>{html.escape(c)}<div class='flags'>{html.escape(' '.join(f))}</div></th>"
                    for c, f in configs.items())
     rows = []
     for b in benches:
         cells = "".join(f"<td>{cell_html(results[b, c], page_dir)}</td>" for c in configs)
-        rows.append(f"<tr><th class='bench'>{html.escape(b)}</th>{cells}</tr>")
+        mode = f"<div class='flags'>{html.escape(modes[b])}</div>" if modes[b] else ""
+        rows.append(f"<tr><th class='bench'>{html.escape(b)}{mode}</th>{cells}</tr>")
     info_html = "".join(f"<tr><td>{html.escape(k)}</td><td>{html.escape(v)}</td></tr>"
                         for k, v in info.items())
     path.write_text(f"""<!DOCTYPE html>
@@ -271,9 +306,82 @@ run: wall-clock time of the whole dpBench run, including loading.
 TIMEOUT after {TIMEOUT_FACTOR}&times; the reference's run time.
 <b>dbl</b> / <b>flt</b>: every hit's distance and position are within 2 ulps of the gold hit at
 double / float precision (position error: largest per-component difference, in ulps of the
-largest gold position component). Hover over a failed check for details.</p>
+largest gold position component). Hover over a failed check for details.
+<b>OpenMC trace</b>: the bench uses a .matsRaysAndHits file and is traced with
+dprtTrace_OpenMC() (<i>not embedded</i>: with expectModelToBeProperlyEmbedded=false); only rays
+with a valid gold hit get checked, so the ray count in its checks can be smaller.</p>
 </body>
 </html>
+""")
+
+
+LATEX_SPECIALS = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$",
+                  "#": r"\#", "_": r"\_", "{": r"\{", "}": r"\}",
+                  "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
+
+
+def tex(text):
+    """Escape plain text for LaTeX."""
+    return "".join(LATEX_SPECIALS.get(ch, ch) for ch in str(text))
+
+
+def check_latex(label, c: Check):
+    if c.ok:
+        return f"{label} $\\checkmark$"
+    return f"{label} $\\times$ {c.num_bad:,}".replace(",", "{,}")
+
+
+def cell_latex(r: Result):
+    lines = []
+    if r.status == "TIMEOUT":
+        lines.append(r"\textbf{TIMEOUT}")
+    if r.seconds_per_pass is not None:
+        lines.append(fmt_ms(r.seconds_per_pass).replace(",", "{,}") + r"\,ms")
+    if r.checks:
+        lines.append(", ".join(check_latex({"DOUBLE": "dbl", "FLOAT": "flt"}.get(k, k), r.checks[k])
+                               for k in ("DOUBLE", "FLOAT") if k in r.checks))
+    if r.status not in ("ok", "TIMEOUT"):
+        lines.append(r"\textit{" + tex(r.status) + "}")
+    if not lines:
+        return "--"
+    if len(lines) == 1:
+        return lines[0]
+    # stacked lines in one cell, without needing extra packages
+    return r"\begin{tabular}[t]{@{}r@{}}" + r" \\ ".join(lines) + r"\end{tabular}"
+
+
+def write_latex(path: Path, benches, configs, results, info, modes):
+    """Write the results as a LaTeX tabular, to be \\input into a table
+    environment of an existing document. Needs booktabs and amssymb."""
+    header = " & ".join([""] + [tex(c) for c in configs])
+    def label(b):
+        if not modes[b]:
+            return tex(b)
+        return (r"\begin{tabular}[t]{@{}l@{}}" + tex(b) + r"\\{\footnotesize "
+                + tex(modes[b]) + r"}\end{tabular}")
+    rows = "\n".join(" & ".join([label(b)] + [cell_latex(results[b, c]) for c in configs]) + r" \\[2pt]"
+                     for b in benches)
+    meta = "\n".join(f"% {k}: {v}" for k, v in info.items())
+    path.write_text(f"""% dpBench-alternatives results; generated by dpBench-alternatives.py
+{meta}
+%
+% Include into a document with \\input{{{path.name}}}, e.g. inside a table
+% environment. Needs \\usepackage{{booktabs}} and \\usepackage{{amssymb}}.
+%
+% Time: one pass tracing all rays of the bench. dbl/flt: every hit's
+% distance and position within 2 ulps of the gold hit at double/float
+% precision; otherwise the number of failing rays. TIMEOUT: killed after
+% {TIMEOUT_FACTOR}x the {REFERENCE_CONFIG} reference's run time. OpenMC
+% trace: traced with dprtTrace_OpenMC() (not embedded: with
+% expectModelToBeProperlyEmbedded=false); only rays with a valid gold hit
+% get checked.
+\\begin{{tabular}}{{l{"r" * len(configs)}}}
+\\toprule
+{header} \\\\
+\\midrule
+{rows}
+\\bottomrule
+\\end{{tabular}}
 """)
 
 
@@ -290,6 +398,9 @@ def main():
                         help="parallel build jobs")
     parser.add_argument("--skip-build", action="store_true",
                         help="don't (re-)build deepeeRT and the bench tools")
+    parser.add_argument("--benches", nargs="+", metavar="PATTERN",
+                        help="only run benches whose name (e.g. bmw/persp) matches one of "
+                             "these glob patterns (default: all)")
     parser.add_argument("--watchdog", type=int, default=600,
                         help="seconds after which a single bench run is aborted")
     parser.add_argument("-o", "--output", type=Path,
@@ -319,7 +430,13 @@ def main():
     if not bench_files:
         sys.exit(f"error: no .dpbench files found in {data_dir}")
     benches = {str(f.relative_to(data_dir).with_suffix("")): f for f in bench_files}
+    if args.benches:
+        benches = {b: f for b, f in benches.items()
+                   if any(fnmatch.fnmatch(b, p) for p in args.benches)}
+        if not benches:
+            sys.exit(f"error: no benches match {args.benches}")
     print(f"found {len(benches)} bench(es) in {data_dir}: {', '.join(benches)}")
+    modes = {b: trace_mode(f) for b, f in benches.items()}
 
     if not args.skip_build:
         ensure_submodules(DEEPEERT_DIR)
@@ -365,8 +482,10 @@ def main():
         "data": str(data_dir),
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    write_html(out_path, list(benches), configs, results, info)
-    print(f"\nwrote {out_path}")
+    write_html(out_path, list(benches), configs, results, info, modes)
+    tex_path = out_path.with_suffix(".tex")
+    write_latex(tex_path, list(benches), configs, results, info, modes)
+    print(f"\nwrote {out_path}\nwrote {tex_path}")
     return 0
 
 

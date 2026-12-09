@@ -43,3 +43,22 @@ target_include_directories(dpMakePrimaryRays PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 if (DPB_FORCE_BUG)
   target_compile_definitions(dpMakePrimaryRays PUBLIC -DFORCE_BUG=1)
 endif()    
+
+# completes a sector model (e.g. half tokamak) by adding rotated copies
+add_executable(dpmAddRotatedCopy
+  apps/addRotatedCopy.cpp
+  )
+target_link_libraries(dpmAddRotatedCopy
+  PUBLIC
+  miniSceneDP
+)
+
+# upgrades .dpmini files to the current format, and sets/dumps the
+# meshes' userGeomData
+add_executable(dpmUserGeomData
+  apps/userGeomData.cpp
+  )
+target_link_libraries(dpmUserGeomData
+  PUBLIC
+  miniSceneDP
+)
