@@ -106,13 +106,15 @@ def bench_command(bench_file: Path, tool: Path, watchdog: int):
 
 
 OPENMC_NOT_EMBEDDED_FLAG = "--openmc-assume-not-embedded"
+OPENMC_Y0_PLANE_FLAG = "--openmc-y0-plane"
 
 
 def trace_mode(bench_file: Path):
     """How dpBench traces this bench, from its command line: a
     .matsRaysAndHits rays file means dprtTrace_OpenMC() (with
     expectModelToBeProperlyEmbedded=false if the command has
-    --openmc-assume-not-embedded); anything else the regular dprtTrace().
+    --openmc-assume-not-embedded, and an implicit y=0 plane with
+    --openmc-y0-plane); anything else the regular dprtTrace().
     Returns a short label for the results tables, '' for dprtTrace()."""
     args = bench_command(bench_file, Path("dpBench"), 0)
     if not any(a.endswith(".matsRaysAndHits") for a in args):
@@ -120,9 +122,11 @@ def trace_mode(bench_file: Path):
             print(f"warning: {bench_file}: {OPENMC_NOT_EMBEDDED_FLAG} "
                   f"without a .matsRaysAndHits file", file=sys.stderr)
         return ""
-    if OPENMC_NOT_EMBEDDED_FLAG in args:
-        return "OpenMC trace, not embedded"
-    return "OpenMC trace, embedded"
+    label = ("OpenMC trace, not embedded" if OPENMC_NOT_EMBEDDED_FLAG in args
+             else "OpenMC trace, embedded")
+    if OPENMC_Y0_PLANE_FLAG in args:
+        label += ", y=0 plane"
+    return label
 
 
 @dataclass
@@ -308,7 +312,8 @@ TIMEOUT after {TIMEOUT_FACTOR}&times; the reference's run time.
 double / float precision (position error: largest per-component difference, in ulps of the
 largest gold position component). Hover over a failed check for details.
 <b>OpenMC trace</b>: the bench uses a .matsRaysAndHits file and is traced with
-dprtTrace_OpenMC() (<i>not embedded</i>: with expectModelToBeProperlyEmbedded=false); only rays
+dprtTrace_OpenMC() (<i>not embedded</i>: with expectModelToBeProperlyEmbedded=false;
+<i>y=0 plane</i>: with dpBench's implicit y=0 plane, --openmc-y0-plane); only rays
 with a valid gold hit get checked, so the ray count in its checks can be smaller.</p>
 </body>
 </html>

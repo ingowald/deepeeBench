@@ -85,6 +85,9 @@ namespace watchDog {
     std::cout << "  -oh outHits.bin (raw dump of traced DPRTHit structs)" << std::endl;
     std::cout << "  --openmc-assume-not-embedded (.matsRaysAndHits only: trace with" << std::endl;
     std::cout << "      expectModelToBeProperlyEmbedded=false; default is true)" << std::endl;
+    std::cout << "  --openmc-y0-plane (.matsRaysAndHits only: the model also has an" << std::endl;
+    std::cout << "      implicit plane at y=0, as in a 180-degree sector model that OpenMC" << std::endl;
+    std::cout << "      instantiated twice; rays end at it if they hit nothing closer)" << std::endl;
     exit(0);
   }
 
@@ -355,6 +358,30 @@ std::vector<int *> devMaterialFronts;
 /*! see --openmc-assume-not-embedded */
 bool openMCProperlyEmbedded = true;
 
+/*! primID of the synthetic hits that --openmc-y0-plane reports where a
+    ray reached the y=0 plane without hitting anything closer */
+const int32_t Y0_PLANE_PRIM_ID = 0x7fffffff;
+
+/*! for --openmc-y0-plane: if 'ray' crosses the plane y=0 (at t>0, and
+    within its [tMin,tMax]), clamp its tMax to that crossing and return
+    the distance to it; else return +inf. A ray whose origin is *on*
+    the plane - ie, |origin.y| is within 4 double ULPs of the origin's
+    largest other coordinate, which is the rounding error with which a
+    previous ray's hit on that plane got computed - does not cross it */
+double clampToY0Plane(DPRTRay &ray)
+{
+  const double inf = std::numeric_limits<double>::infinity();
+  const double onPlaneTolerance
+    = 4.*ulpOf(std::max(std::abs(ray.origin.x),std::abs(ray.origin.z)),52);
+  if (std::abs(ray.origin.y) <= onPlaneTolerance || ray.direction.y == 0.)
+    return inf;
+  const double t = -ray.origin.y/ray.direction.y;
+  if (!(t > ray.tMin && t < ray.tMax))
+    return inf;
+  ray.tMax = t;
+  return t;
+}
+
 void trace(DPRTModel dpModel,
            std::vector<DPRTRay *> &devRayFronts,
            std::vector<DPRTHit *> &devHitFronts,
@@ -378,6 +405,7 @@ int main(int ac, char **av)
   // max error (in ulps of the respective precision) for a hit to count
   // as correct
   const double checkMaxULPs = 2.;
+  bool y0Plane = false;
 
   for (int i=1;i<ac;i++) {
     const std::string arg = av[i];
@@ -389,6 +417,8 @@ int main(int ac, char **av)
       inRaysName = av[++i];
     else if (arg == "--openmc-assume-not-embedded")
       openMCProperlyEmbedded = false;
+    else if (arg == "--openmc-y0-plane")
+      y0Plane = true;
     else if (arg == "--watchDog")
       watchDog::timeToTrigger = std::stoi(av[++i]);
     else if (arg[0] != '-' && inModelName.empty())
@@ -414,6 +444,8 @@ int main(int ac, char **av)
     || endsWith(inRaysName,".raysAndHits") || endsWith(inRaysName,".dpRaysAndHits");
   if (!openMCProperlyEmbedded && !haveMaterials)
     usage("--openmc-assume-not-embedded requires a .matsRaysAndHits rays file");
+  if (y0Plane && !haveMaterials)
+    usage("--openmc-y0-plane requires a .matsRaysAndHits rays file");
   std::vector<int> materials;
   std::vector<std::vector<DPRTRay>> hostRayFronts
     = haveMaterials
@@ -426,6 +458,19 @@ int main(int ac, char **av)
     devMaterialFronts = { upload<int>(materials) };
     std::cout << "tracing with dprtTrace_OpenMC(), expectModelToBeProperlyEmbedded="
               << (openMCProperlyEmbedded ? "true" : "false") << std::endl;
+  }
+  // --openmc-y0-plane: distance to the y=0 plane per ray (+inf if the
+  // ray doesn't cross it); rays get clamped to it before tracing
+  std::vector<double> y0PlaneT;
+  if (y0Plane) {
+    y0PlaneT.resize(hostRayFronts[0].size());
+    size_t numClamped = 0;
+    for (size_t i=0;i<y0PlaneT.size();i++) {
+      y0PlaneT[i] = clampToY0Plane(hostRayFronts[0][i]);
+      numClamped += std::isfinite(y0PlaneT[i]);
+    }
+    std::cout << "--openmc-y0-plane: " << prettyNumber(numClamped)
+              << " rays cross the y=0 plane" << std::endl;
   }
   std::vector<DPRTRay *> devRayFronts;
   std::vector<DPRTHit *> devHitFronts;
@@ -468,6 +513,28 @@ int main(int ac, char **av)
   std::cout << "PERF_SECONDS_PER_PASS " << (timeForTheseIts/numItsDone)
             << " " << numRaysInTotal << std::endl;
   watchDog::end();
+
+  if (y0Plane) {
+    // rays that reached the y=0 plane without hitting anything closer
+    // report a (synthetic) hit on it. Not part of the timed traces
+    std::vector<DPRTHit> hits(devRayCounts[0]);
+    cudaMemcpy(hits.data(),devHitFronts[0],hits.size()*sizeof(DPRTHit),
+               cudaMemcpyDefault);
+    size_t numPlaneHits = 0;
+    for (size_t i=0;i<hits.size();i++)
+      if (hits[i].primID < 0 && std::isfinite(y0PlaneT[i])) {
+        hits[i].primID = Y0_PLANE_PRIM_ID;
+        hits[i].instID = -1;
+        hits[i].geomUserData = 0;
+        hits[i].t = y0PlaneT[i];
+        hits[i].u = hits[i].v = 0.;
+        numPlaneHits++;
+      }
+    cudaMemcpy(devHitFronts[0],hits.data(),hits.size()*sizeof(DPRTHit),
+               cudaMemcpyDefault);
+    std::cout << "--openmc-y0-plane: " << prettyNumber(numPlaneHits)
+              << " rays hit the y=0 plane (primID " << Y0_PLANE_PRIM_ID << ")" << std::endl;
+  }
 
   if (!outHitsName.empty()) {
     // raw dump of the traced hits, all ray fronts back to back, as
